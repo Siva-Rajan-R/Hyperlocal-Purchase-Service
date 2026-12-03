@@ -129,6 +129,11 @@ class DeletePurchaseSchema(BaseModel):
     shop_id: str
 
 
+class BulkDeletePurchaseSchema(BaseModel):
+    ids: List[str]
+    shop_id: Optional[str] = None
+
+
 class CancelPurchaseSchema(BaseModel):
     id: str
     shop_id: str
@@ -199,6 +204,7 @@ class GetAllPurchaseSchemas(BaseModel):
     exclude_no_returns: Optional[bool] = None
     exclude_without_return: Optional[bool] = None
     exclude_without_returns: Optional[bool] = None
+    include_meta: Optional[bool] = False
 
 class GetPurchaseByShopIdSchema(BaseModel):
     limit: int = 10
@@ -265,6 +271,7 @@ class GetPurchaseByShopIdSchema(BaseModel):
     exclude_no_returns: Optional[bool] = None
     exclude_without_return: Optional[bool] = None
     exclude_without_returns: Optional[bool] = None
+    include_meta: Optional[bool] = False
 
 class GetPurchaseByIdSchema(BaseModel):
     id:str

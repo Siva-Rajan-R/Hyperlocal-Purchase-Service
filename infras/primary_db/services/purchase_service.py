@@ -2516,6 +2516,99 @@ class PurchaseService:
 
         return True
 
+    async def bulk_delete(self, shop_id: str, ids: List[str]) -> dict:
+        """Bulk delete purchases belonging to shop_id across Postgres and Mongo Read DB."""
+        from infras.read_db.repos.purchase_repo import (
+            PurchaseReadDbRepo,
+            PurchaseStatsReadDbRepo,
+            SupplierStatsReadDbRepo,
+        )
+
+        deleted_ids: List[str] = []
+        failed_items: List[dict] = []
+        affected_supplier_ids = set()
+
+        seen = set()
+        clean_ids: List[str] = []
+        for raw_id in ids or []:
+            pid = str(raw_id).strip()
+            if pid and pid not in seen:
+                seen.add(pid)
+                clean_ids.append(pid)
+
+        for pid in clean_ids:
+            try:
+                pg_row = await self.purchase_repo_obj.delete_for_bulk(shop_id=shop_id, identifier=pid)
+                candidate_ids = [pid]
+                if pg_row:
+                    if pg_row.get("id"):
+                        candidate_ids.append(str(pg_row["id"]))
+                    if pg_row.get("ui_id"):
+                        candidate_ids.append(str(pg_row["ui_id"]))
+                    if pg_row.get("supplier_id"):
+                        affected_supplier_ids.add(str(pg_row["supplier_id"]))
+
+                mongo_deleted = False
+                mongo_suppliers: List[str] = []
+                try:
+                    mongo_deleted, mongo_suppliers = await PurchaseReadDbRepo.delete_purchase_for_shop(
+                        purchase_ids=candidate_ids,
+                        shop_id=shop_id,
+                    )
+                    for sup_id in mongo_suppliers:
+                        affected_supplier_ids.add(sup_id)
+                except Exception as me:
+                    ic(f"Error deleting purchase {pid} from Read DB: {me}")
+
+                if pg_row or mongo_deleted:
+                    deleted_ids.append(pid)
+                else:
+                    failed_items.append({"id": pid, "reason": "Purchase not found in shop"})
+            except Exception as e:
+                ic(f"Error bulk deleting purchase {pid}: {e}")
+                failed_items.append({"id": pid, "reason": str(e)})
+
+        deleted_count = len(deleted_ids)
+        if deleted_count > 0:
+            await self.session.commit()
+
+            try:
+                await PurchaseStatsReadDbRepo.update_stats(shop_id)
+                for sup_id in affected_supplier_ids:
+                    await SupplierStatsReadDbRepo.update_supplier_stats(shop_id, sup_id)
+            except Exception as e:
+                ic(f"Failed to update purchase stats during bulk delete: {e}")
+
+            try:
+                from messaging.main import RabbitMQMessagingConfig
+                rabbitmq_msg_obj = RabbitMQMessagingConfig()
+                await rabbitmq_msg_obj.publish_event(
+                    routing_key="activity_logs.routing.key",
+                    exchange_name="activity_logs.exchange",
+                    payload={
+                        "shop_id": shop_id,
+                        **get_activity_log_user_info(),
+                        "service": "Purchase",
+                        "action": "DELETED",
+                        "entity_type": "PURCHASES",
+                        "entity_id": "BULK_DELETE",
+                        "entity_name": f"{deleted_count} Purchases",
+                        "description": f"{deleted_count} Purchases deleted",
+                        "changes": [],
+                    },
+                    headers={},
+                )
+            except Exception as e:
+                ic(f"Failed to publish bulk delete activity log for purchases: {e}")
+
+        return {
+            "deleted_count": deleted_count,
+            "failed_count": len(failed_items),
+            "total": len(clean_ids),
+            "deleted_ids": deleted_ids,
+            "failed_items": failed_items,
+        }
+
 
     async def get_purchases(self,data:GetAllPurchaseSchemas):
         return await self.purchase_repo_obj.get_purchases(data=data)

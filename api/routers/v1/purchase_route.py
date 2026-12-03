@@ -1,9 +1,10 @@
 from hyperlocal_platform.core.enums.timezone_enum import TimeZoneEnum
 from ...handlers.purchase_handler import HandlePurchaseRequest
-from fastapi import APIRouter,Query,Depends
+from fastapi import APIRouter,Query,Depends,Request
 from infras.primary_db.main import AsyncSession,get_pg_async_session
 from typing import Optional,Annotated,List
-from schemas.v1.purchase_schemas.request_schema import RecordPurchasePaymentSchema, CreatePurchaseSchema,UpdatePurchaseSchema,DeletePurchaseSchema,GetPurchaseByIdSchema,GetPurchaseByShopIdSchema,GetAllPurchaseSchemas,GetPurchaseByProductIdSchema,GetPurchaseBySupplierIdSchema,CancelPurchaseSchema
+from core.utils.user_context import verify_delete_eligibility
+from schemas.v1.purchase_schemas.request_schema import RecordPurchasePaymentSchema, CreatePurchaseSchema,UpdatePurchaseSchema,DeletePurchaseSchema,BulkDeletePurchaseSchema,GetPurchaseByIdSchema,GetPurchaseByShopIdSchema,GetAllPurchaseSchemas,GetPurchaseByProductIdSchema,GetPurchaseBySupplierIdSchema,CancelPurchaseSchema
 from core.data_formats.enums.purchase_enums import PurchaseTypeEnums,PurchaseViewsEnums
 
 
@@ -33,6 +34,18 @@ async def cancel(data: CancelPurchaseSchema, session: ASYNC_PG_SESSION, user_id:
     return await HandlePurchaseRequest(session=session).cancel(data=data, executing_user_id=user_id or "")
 
 
+
+
+@router.post("/{shop_id}/bulk-delete")
+async def bulk_delete_purchases(shop_id: str, data: BulkDeletePurchaseSchema, request: Request, session: ASYNC_PG_SESSION):
+    await verify_delete_eligibility(request=request, shop_id=shop_id, required_permission="delete_purchase")
+    return await HandlePurchaseRequest(session=session).bulk_delete(shop_id=shop_id, ids=data.ids)
+
+
+@router.delete("/{shop_id}/bulk")
+async def bulk_delete_purchases_del(shop_id: str, data: BulkDeletePurchaseSchema, request: Request, session: ASYNC_PG_SESSION):
+    await verify_delete_eligibility(request=request, shop_id=shop_id, required_permission="delete_purchase")
+    return await HandlePurchaseRequest(session=session).bulk_delete(shop_id=shop_id, ids=data.ids)
 
 
 @router.delete("/{shop_id}/{id}")

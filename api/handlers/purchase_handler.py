@@ -298,6 +298,17 @@ class HandlePurchaseRequest:
             )
         )
 
+    async def bulk_delete(self, shop_id: str, ids: List[str]):
+        res = await self.purchase_service_obj.bulk_delete(shop_id=shop_id, ids=ids)
+        return SuccessResponseTypDict(
+            detail=BaseResponseTypDict(
+                msg=f"{res['deleted_count']} Purchases deleted successfully",
+                status_code=200,
+                success=True,
+            ),
+            data=res,
+        )
+
     async def cancel(self, data: CancelPurchaseSchema, executing_user_id: Optional[str] = None):
         res = await self.purchase_service_obj.cancel(data=data, executing_user_id=executing_user_id)
         if res:

@@ -322,6 +322,64 @@ class PurchaseRepo:
         except Exception as ex:
             ic("Error deleting purchase from Postgres:", ex)
             return []
+
+    async def delete_for_bulk(self, shop_id: str, identifier: str) -> Optional[dict]:
+        """Delete a purchase belonging to shop_id by id or ui_id, cleaning all child FK tables."""
+        from ..models.customfield_model import PurchaseCustomFieldsValues
+        from ..models.purchase_model import PurchaseHistory, PurchaseReturnItems
+
+        lookup_stmt = select(Purchase.id, Purchase.ui_id, Purchase.supplier_id).where(
+            Purchase.shop_id == shop_id,
+            or_(Purchase.id == identifier, Purchase.ui_id == identifier),
+        )
+        existing = (await self.session.execute(lookup_stmt)).mappings().first()
+        if not existing:
+            return None
+
+        pg_id = existing["id"]
+        ui_id = existing.get("ui_id")
+        match_ids = list({val for val in (pg_id, ui_id, identifier) if val})
+
+        item_ids = (
+            await self.session.execute(select(PurchaseItems.id).where(PurchaseItems.purchase_id == pg_id))
+        ).scalars().all()
+        return_ids = (
+            await self.session.execute(select(PurchaseReturns.id).where(PurchaseReturns.purchase_id == pg_id))
+        ).scalars().all()
+
+        ret_item_conds = []
+        if return_ids:
+            ret_item_conds.append(PurchaseReturnItems.return_id.in_(return_ids))
+        if item_ids:
+            ret_item_conds.append(PurchaseReturnItems.purchase_item_id.in_(item_ids))
+        if ret_item_conds:
+            await self.session.execute(delete(PurchaseReturnItems).where(or_(*ret_item_conds)))
+
+        await self.session.execute(delete(PurchaseReturns).where(PurchaseReturns.purchase_id == pg_id))
+        await self.session.execute(delete(PurchaseHistory).where(PurchaseHistory.purchase_id == pg_id))
+        await self.session.execute(delete(PurchaseItemsPricing).where(PurchaseItemsPricing.purchase_id == pg_id))
+        await self.session.execute(delete(PurchaseItemsStoragelocation).where(PurchaseItemsStoragelocation.purchase_id == pg_id))
+        await self.session.execute(delete(PurchaseItemsReorderPoint).where(PurchaseItemsReorderPoint.purchase_id == pg_id))
+        if item_ids:
+            await self.session.execute(delete(PurchaseItems).where(PurchaseItems.id.in_(item_ids)))
+        await self.session.execute(
+            delete(PurchaseCustomFieldsValues).where(
+                PurchaseCustomFieldsValues.shop_id == shop_id,
+                PurchaseCustomFieldsValues.purchase_id.in_(match_ids),
+            )
+        )
+
+        del_stmt = (
+            delete(Purchase)
+            .where(Purchase.id == pg_id, Purchase.shop_id == shop_id)
+            .returning(*self.purchase_cols)
+        )
+        deleted_row = (await self.session.execute(del_stmt)).mappings().first()
+        return dict(deleted_row) if deleted_row else {
+            "id": pg_id,
+            "ui_id": ui_id,
+            "supplier_id": existing.get("supplier_id"),
+        }
     
     async def get_purchases(self,data:GetAllPurchaseSchemas):
         from datetime import datetime, timezone
@@ -475,6 +533,12 @@ class PurchaseRepo:
         elif ex_non_ret_shop:
             conds.append(exists(select(1).where(PurchaseReturns.purchase_id == Purchase.id)))
 
+        include_meta = bool(getattr(data, "include_meta", False))
+        total_count = None
+        if include_meta:
+            count_stmt = select(func.count(Purchase.id)).where(and_(*conds))
+            total_count = int((await self.session.execute(count_stmt)).scalar_one() or 0)
+
         stmt = (
             select(Purchase)
             .where(and_(*conds))
@@ -483,12 +547,14 @@ class PurchaseRepo:
                 selectinload(Purchase.items).selectinload(PurchaseItems.storage_locations),
                 selectinload(Purchase.items).selectinload(PurchaseItems.reorder_point)
             )
-            .order_by(Purchase.created_at.desc())
+            .order_by(Purchase.created_at.desc(), Purchase.id.asc())
             .offset(offset=cursor).limit(limit=data.limit)
         )
 
         res = (await self.session.execute(stmt)).scalars().all()
         ic(res)
+        if include_meta:
+            return {"purchases": list(res), "total_count": total_count or 0}
         return res
     
 

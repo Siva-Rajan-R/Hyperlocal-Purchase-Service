@@ -360,21 +360,26 @@ class PurchaseReadDbRepo:
     @staticmethod
     async def get_all(
         data:GetAllPurchaseSchemas
-    ) -> List[dict]:
+    ):
         query = build_purchase_mongo_query({}, data)
 
         offset = data.offset - 1 if data.offset > 0 else 0
+        include_meta = bool(getattr(data, "include_meta", False))
         cursor = PURCHAESE_COLLECTION.find(
             query,
             {"_id": 0}
-        ).sort([("created_at", -1), ("purchase_date", -1)]).skip(offset * data.limit).limit(data.limit)
+        ).sort([("created_at", -1), ("purchase_date", -1), ("id", 1), ("_id", 1)]).skip(offset * data.limit).limit(data.limit)
         res = await cursor.to_list(length=None)
-        return [PurchaseReadDbRepo._populate_limit_fields(doc) for doc in res]
+        items = [PurchaseReadDbRepo._populate_limit_fields(doc) for doc in res]
+        if include_meta:
+            total_count = int(await PURCHAESE_COLLECTION.count_documents(query))
+            return {"purchases": items, "total_count": total_count}
+        return items
 
     @staticmethod
     async def get_by_shop_id(
         data:GetPurchaseByShopIdSchema
-    ) -> List[dict]:
+    ):
         base = {"shop_id": data.shop_id}
         if getattr(data, 'supplier_id', None):
             supp_val = str(data.supplier_id).strip()
@@ -388,12 +393,17 @@ class PurchaseReadDbRepo:
         query = build_purchase_mongo_query(base, data)
 
         offset = data.offset - 1 if data.offset > 0 else 0
+        include_meta = bool(getattr(data, "include_meta", False))
         cursor = PURCHAESE_COLLECTION.find(
             query,
             {"_id": 0}
-        ).sort([("created_at", -1), ("purchase_date", -1)]).skip(offset * data.limit).limit(data.limit)
+        ).sort([("created_at", -1), ("purchase_date", -1), ("id", 1), ("_id", 1)]).skip(offset * data.limit).limit(data.limit)
         res = await cursor.to_list(length=None)
-        return [PurchaseReadDbRepo._populate_limit_fields(doc) for doc in res]
+        items = [PurchaseReadDbRepo._populate_limit_fields(doc) for doc in res]
+        if include_meta:
+            total_count = int(await PURCHAESE_COLLECTION.count_documents(query))
+            return {"purchases": items, "total_count": total_count}
+        return items
 
     @staticmethod
     async def get_by_id(
@@ -428,7 +438,7 @@ class PurchaseReadDbRepo:
         cursor = PURCHAESE_COLLECTION.find(
             query,
             {"_id": 0}
-        ).sort([("created_at", -1), ("purchase_date", -1)]).skip(offset * data.limit).limit(data.limit)
+        ).sort([("created_at", -1), ("purchase_date", -1), ("id", 1), ("_id", 1)]).skip(offset * data.limit).limit(data.limit)
         res = await cursor.to_list(length=None)
         return [PurchaseReadDbRepo._populate_limit_fields(doc) for doc in res]
 
@@ -448,7 +458,7 @@ class PurchaseReadDbRepo:
         cursor = PURCHAESE_COLLECTION.find(
             query,
             {"_id": 0}
-        ).sort([("created_at", -1), ("purchase_date", -1)]).skip(offset * data.limit).limit(data.limit)
+        ).sort([("created_at", -1), ("purchase_date", -1), ("id", 1), ("_id", 1)]).skip(offset * data.limit).limit(data.limit)
         res = await cursor.to_list(length=None)
         return [PurchaseReadDbRepo._populate_limit_fields(doc) for doc in res]
     
@@ -534,6 +544,31 @@ class PurchaseReadDbRepo:
             
         ic(result)
         return result.deleted_count > 0
+
+    @staticmethod
+    async def delete_purchase_for_shop(purchase_ids: List[str], shop_id: str) -> tuple[bool, List[str]]:
+        """Delete matching purchase docs scoped to shop_id and return (deleted, affected_supplier_ids)."""
+        candidates = list({str(pid).strip() for pid in (purchase_ids or []) if pid and str(pid).strip()})
+        if not candidates:
+            return False, []
+        query = {
+            "shop_id": shop_id,
+            "$or": [
+                {"purchase_id": {"$in": candidates}},
+                {"id": {"$in": candidates}},
+                {"ui_id": {"$in": candidates}},
+            ],
+        }
+        docs = await PURCHAESE_COLLECTION.find(query, {"supplier": 1, "supplier_id": 1}).to_list(length=None)
+        supplier_ids: List[str] = []
+        for doc in docs:
+            sup_obj = doc.get("supplier")
+            sup_id = sup_obj.get("supplier_id") if isinstance(sup_obj, dict) else doc.get("supplier_id")
+            if sup_id:
+                supplier_ids.append(str(sup_id))
+
+        result = await PURCHAESE_COLLECTION.delete_many(query)
+        return result.deleted_count > 0, supplier_ids
 
     # @staticmethod
     # async def get_purchase_by_id(data: GetPurchaseByIdSchema) -> PurchaseReadModel:
