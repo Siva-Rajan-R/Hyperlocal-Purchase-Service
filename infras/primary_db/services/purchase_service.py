@@ -2278,8 +2278,8 @@ class PurchaseService:
                     asyncio.create_task(SupplierStatsReadDbRepo.update_supplier_stats(fresh_pur.shop_id, supplier_id))
 
                 else:
-                    paid_diff = round(total_amount_paid - original_paid_amount, 2)
-                    outstanding_diff = round(new_outstanding - old_outstanding, 2)
+                    paid_diff = round(float(total_amount_paid) - float(original_paid_amount), 2)
+                    outstanding_diff = round(float(new_outstanding) - float(old_outstanding), 2)
 
                     if paid_diff != 0 or outstanding_diff != 0:
                         last_payment = payment_infos_dicts[-1] if payment_infos_dicts else {}
@@ -2288,29 +2288,33 @@ class PurchaseService:
                             pay_method = pay_method.value
                         ref_no = last_payment.get("reference_no") or last_payment.get("ref_no") or last_payment.get("transaction_no") or getattr(data, "notes", None) or ""
                         ref_suffix = f" (Txn/Ref: {ref_no})" if ref_no and "Txn/Ref" not in str(last_payment.get("notes") or "") else ""
+                        invoice_ref = getattr(fresh_pur, 'invoice_no', None) or getattr(fresh_pur, 'ui_id', '') or ''
 
-                        if paid_diff > 0:
+                        # Supplier total outstanding always changes by exact outstanding_diff
+                        if outstanding_diff > 0:
+                            update_type = "INCREMENT"
+                            diff_amount = outstanding_diff
+                        elif outstanding_diff < 0:
                             update_type = "DECREMENT"
-                            diff_amount = paid_diff
-                            notes_str = last_payment.get("notes") or f"Purchase correction of {paid_diff} for purchase {getattr(fresh_pur, 'invoice_no', '')}"
+                            diff_amount = abs(outstanding_diff)
+                        else:
+                            update_type = "INCREMENT"
+                            diff_amount = 0.0
+
+                        if paid_diff < 0:
+                            notes_str = f"Payment reduced by {abs(paid_diff):.2f} (Paid: {float(total_amount_paid):.2f}) for purchase {invoice_ref}"
+                            cleared_amt = 0.0
+                        elif paid_diff > 0:
+                            notes_str = last_payment.get("notes") or f"Purchase correction of {paid_diff:.2f} for purchase {invoice_ref}"
                             if ref_suffix and ref_suffix not in notes_str:
                                 notes_str += ref_suffix
                             cleared_amt = float(paid_diff)
-                        elif paid_diff < 0:
-                            update_type = "INCREMENT"
-                            diff_amount = abs(paid_diff)
-                            notes_str = f"Payment reduced by {abs(paid_diff)} for purchase {getattr(fresh_pur, 'invoice_no', '')}"
-                            cleared_amt = 0.0
                         elif outstanding_diff > 0:
-                            update_type = "INCREMENT"
-                            diff_amount = outstanding_diff
-                            notes_str = f"Purchase updated (cost increased by {outstanding_diff})"
+                            notes_str = f"Purchase updated (cost increased by {outstanding_diff:.2f}) for purchase {invoice_ref}"
                             cleared_amt = 0.0
                         else:
-                            update_type = "DECREMENT"
-                            diff_amount = abs(outstanding_diff)
-                            notes_str = f"Purchase updated (cost reduced by {abs(outstanding_diff)})"
-                            cleared_amt = float(diff_amount)
+                            notes_str = f"Purchase updated (cost reduced by {abs(outstanding_diff):.2f}) for purchase {invoice_ref}"
+                            cleared_amt = 0.0
 
                         try:
                             supplier_payload = {
@@ -2955,21 +2959,48 @@ class PurchaseService:
             {"$set": {"status": "CANCELED", "payment_status": "CANCELED", "outstanding_amount": 0.0, "can_update": False}}
         )
 
-        if supplier_id and outstanding_amount > 0:
+        if supplier_id:
             try:
                 from messaging.main import RabbitMQMessagingConfig
                 rabbitmq_msg_obj = RabbitMQMessagingConfig()
+                rev_outstanding = float(max(0.0, outstanding_amount))
+                item_infos_doc = (read_doc.get("item_infos") or {}) if read_doc else {}
+                if not item_infos_doc and pur_db_res and getattr(pur_db_res, "item_infos", None):
+                    item_infos_doc = pur_db_res.item_infos if isinstance(pur_db_res.item_infos, dict) else {}
+                charges_doc = (read_doc.get("charges_infos") or {}) if read_doc else (getattr(pur_db_res, "charges_infos", None) or {})
+                calc_doc = (read_doc.get("calculations") or read_doc.get("calculation_infos") or {}) if read_doc else (getattr(pur_db_res, "calculation_infos", None) or {})
+
+                if read_doc and read_doc.get("total_cost") is not None and float(read_doc.get("total_cost") or 0.0) > 0:
+                    total_amount = float(read_doc.get("total_cost") or 0.0)
+                elif read_doc and read_doc.get("total_amount") is not None and float(read_doc.get("total_amount") or 0.0) > 0:
+                    total_amount = float(read_doc.get("total_amount") or 0.0)
+                elif item_infos_doc.get("total_pur_cost") is not None:
+                    base_cost = float(item_infos_doc.get("total_pur_cost") or 0.0)
+                    gst_cost = float(item_infos_doc.get("total_gst_amount") or 0.0)
+                    distribute_by = str(calc_doc.get("distribute_by", "NONE") if isinstance(calc_doc, dict) else "NONE").upper()
+                    transport_ch = float(charges_doc.get("transport_charge", 0) or 0) if isinstance(charges_doc, dict) else 0.0
+                    other_ch = float(charges_doc.get("other_charge", 0) or 0) if isinstance(charges_doc, dict) else 0.0
+                    extra_charges = (transport_ch + other_ch) if distribute_by == "NONE" else 0.0
+                    total_amount = round(base_cost + gst_cost + extra_charges, 2)
+                elif read_doc:
+                    total_amount = float(read_doc.get("paid_amount") or 0.0) + rev_outstanding
+                else:
+                    total_amount = sum(p["qty_to_revert"] * p["buy_price"] for p in items_to_process)
+
                 supplier_payload = {
                     "id": supplier_id,
                     "shop_id": shop_id,
                     "outstanding_infos": {
-                        "amount": float(outstanding_amount)
+                        "amount": rev_outstanding
                     },
                     "type": "DECREMENT",
                     "entity_name": "purchase",
                     "entity_id": purchase_id,
                     "invoice_no": invoice_no,
-                    "notes": f"canceled purchase {invoice_no}",
+                    "payment_method": "ADJUSTED",
+                    "cleared_amount": 0.0,
+                    "outstanding_amount": 0.0,
+                    "notes": f"Cancelled purchase {invoice_no} (Total: ₹{float(total_amount):.2f}, Outstanding reversed: ₹{rev_outstanding:.2f})",
                     "from_purchase_service": True
                 }
                 await rabbitmq_msg_obj.publish_event(
@@ -3014,6 +3045,7 @@ class PurchaseService:
                     "batch_id": proc_item["batch_id"],
                     "stocks": -qty_reverted,
                     "purchase_amounts": -item_amount,
+                    "gross_spend": -float(locals().get("total_amount", item_amount) if i == 0 else 0.0),
                     "outstanding_amounts": -item_outstanding_delta
                 })
 

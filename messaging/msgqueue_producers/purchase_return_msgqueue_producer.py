@@ -273,22 +273,10 @@ class MessagingQueuePurchaseReturnProducer:
                                         "from_purchase_service": True
                                     }
 
-                                    # 1. Sync via direct HTTP call to Supplier Service (fast & guaranteed synchronous DB update)
+                                    # 1. Primary async path: publish to RabbitMQ
+                                    rmq_published = False
                                     try:
-                                        import os, httpx
-                                        supplier_service_url = os.getenv("SUPPLIER_SERVICE_URL", "http://127.0.0.1:8002")
-                                        async with httpx.AsyncClient(timeout=5.0) as client:
-                                            http_res = await client.put(
-                                                f"{supplier_service_url}/suppliers/outstanding",
-                                                json=supplier_payload
-                                            )
-                                            ic(f"Supplier service HTTP sync result: {http_res.status_code}")
-                                    except Exception as http_err:
-                                        ic(f"HTTP call to supplier service failed: {http_err}")
-
-                                    # 2. Also publish to RabbitMQ for event-driven consumers
-                                    try:
-                                        await rabbitmq_msg_obj.publish_event(
+                                        rmq_published = await rabbitmq_msg_obj.publish_event(
                                             routing_key="suppliers.service.routing.key",
                                             exchange_name="suppliers.service.exchange",
                                             payload=supplier_payload,
@@ -301,6 +289,21 @@ class MessagingQueuePurchaseReturnProducer:
                                         )
                                     except Exception as rmq_err:
                                         ic(f"RabbitMQ publish to supplier service failed: {rmq_err}")
+                                        rmq_published = False
+
+                                    # 2. Fallback to direct HTTP call only if RabbitMQ publish failed or returned falsy
+                                    if not rmq_published:
+                                        try:
+                                            import os, httpx
+                                            supplier_service_url = os.getenv("SUPPLIER_SERVICE_URL", "http://127.0.0.1:8002")
+                                            async with httpx.AsyncClient(timeout=5.0) as client:
+                                                http_res = await client.put(
+                                                    f"{supplier_service_url}/suppliers/outstanding",
+                                                    json=supplier_payload
+                                                )
+                                                ic(f"Supplier service HTTP fallback result: {http_res.status_code}")
+                                        except Exception as http_err:
+                                            ic(f"HTTP fallback to supplier service failed: {http_err}")
                         except Exception as e:
                             ic(f"Failed to process supplier ledger update: {e}")
 
